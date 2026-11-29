@@ -10,6 +10,15 @@ All notable changes to this project will be documented in this file.
   refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
   for the registration's errno.
 
+- `ev.ProcessWait` on the kqueue backend no longer blocks the loop until a child
+  ends when the kernel refuses to watch it with an error other than "no such
+  process", for example for lack of memory: it fails with an error, leaving a
+  child that has not ended to be waited for again, or gives the status of a child
+  that has already ended. For a process that is no child it fails with
+  `ProcessNotFound`. "No such process" still blocks the loop until the status is
+  there, also while the child is still ending. A `waitpid` interrupted by a signal
+  is retried instead of failing the wait.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 
