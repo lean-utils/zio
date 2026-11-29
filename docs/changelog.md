@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `childKill` (`std.process.Child.kill`) no longer leaves a zombie when its
+  process watch fails, for example when the kqueue backend's registration is
+  refused: it waits for the child on a thread pool worker. On a runtime without
+  workers (`max_threads` of zero, a single-threaded build) it still returns
+  without that wait, and the child stays unreaped.
 - The kqueue backend no longer loses the removal of a registration when there is
   no memory to buffer it: it reserves the room when the registration is made. The
   lost removal left a registration that woke every poll once its descriptor was
