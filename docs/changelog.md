@@ -37,6 +37,12 @@ All notable changes to this project will be documented in this file.
   process wait is pending: one already waiting for an ending child then never
   completes, and can only be canceled.
 
+- `ev.ProcessWait` on the kqueue backend no longer calls a blocking `waitpid`:
+  the kernel's exit event can come before the status, and the wait then goes on
+  at `SIGCHLD` as above, with the same needs of its disposition. A wait whose
+  process the kernel refused to watch no longer reports the stop of a traced
+  process as an end by signal 127: the wait goes on.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 

@@ -248,8 +248,9 @@ queue_size: u16,
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
 wall_armed: ?u64 = null,
-/// Process waits answered with ESRCH whose process had no status yet: it is
-/// still ending. SIGCHLD is the notification left for them.
+/// Process waits whose registration is spent or was refused and whose process had
+/// no terminal status yet: it is still ending, or it was found stopped. SIGCHLD
+/// is the notification left for them.
 ending: Queue(Completion) = .{},
 /// Whether the SIGCHLD knote is registered. Added for the first wait in
 /// `ending` and kept until deinit.
@@ -871,8 +872,8 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
                         left_any = true;
                         break;
                     },
-                    // A process wait asks for this only when its process is
-                    // still ending: the event will not come again.
+                    // A process wait asks for this only when its process has no
+                    // terminal status yet: no event of its own will come.
                     .requeue => if (completion.op == .process_wait) {
                         self.removeFromPollQueue(completion);
                         self.park(state, completion);
@@ -890,8 +891,8 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     return wall_fired;
 }
 
-/// Keeps a process wait until its ending process has a status. The wait has left
-/// `poll_queue`.
+/// Keeps a process wait until its process has a terminal status. The wait has
+/// left `poll_queue`.
 fn park(self: *Self, state: *LoopState, completion: *Completion) void {
     if (!self.watches_sigchld) {
         self.watchSigchld() catch |err| {
@@ -934,15 +935,15 @@ fn watchSigchld(self: *Self) error{ SystemResources, Unexpected }!void {
     self.watches_sigchld = true;
 }
 
-/// Completes each wait in `ending` whose process has a status now, or will never
-/// leave one: under an ignored SIGCHLD, or SA_NOCLDWAIT, the kernel reaps the
-/// child itself and sends no signal.
+/// Completes each wait in `ending` whose process has a terminal status now, or
+/// will never leave one: under an ignored SIGCHLD, or SA_NOCLDWAIT, the kernel
+/// reaps the child itself and sends no signal.
 fn reapEnding(self: *Self, state: *LoopState) void {
     var iter: ?*Completion = self.ending.head;
     while (iter) |completion| {
         iter = completion.next;
 
-        if (!takeStatus(completion, posix.system.W.NOHANG)) {
+        if (takeStatus(completion) != .taken) {
             var action: std.c.Sigaction = undefined;
             const rc = std.c.sigaction(.CHLD, null, &action);
             if (posix.errno(rc) != .SUCCESS) {
@@ -959,38 +960,51 @@ fn reapEnding(self: *Self, state: *LoopState) void {
     }
 }
 
-/// Sets the result of a process wait from `waitpid`. False, which only `WNOHANG`
-/// answers: the process has no status yet.
-fn takeStatus(completion: *Completion, options: c_int) bool {
+const TakeStatus = enum {
+    /// The wait has its result: a terminal status, or an error of `waitpid`.
+    taken,
+    /// The process has no status.
+    none,
+    /// The status said that the process stopped, which `waitpid` reports for a
+    /// traced process without being asked. It is no end; the report is used up.
+    stopped,
+};
+
+/// Asks `waitpid` for the status of a process wait's process, without waiting
+/// for one, and sets the wait's result from a terminal status.
+fn takeStatus(completion: *Completion) TakeStatus {
     const data = completion.cast(ProcessWait);
     var status: c_int = 0;
     while (true) {
-        const rc = posix.system.waitpid(data.handle, &status, options);
+        const rc = posix.system.waitpid(data.handle, &status, posix.system.W.NOHANG);
         switch (posix.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             .CHILD => {
                 completion.setError(error.ProcessNotFound);
-                return true;
+                return .taken;
             },
             else => {
                 completion.setError(error.Unexpected);
-                return true;
+                return .taken;
             },
         }
-        if (rc == 0) return false;
+        if (rc == 0) return .none;
         break;
     }
 
-    // Decode wait status (WEXITSTATUS and WTERMSIG equivalent)
+    // Decode wait status (WIFSTOPPED, WEXITSTATUS and WTERMSIG equivalent)
     const ustatus: u32 = @bitCast(status);
     const exit_code: u8 = @intCast((ustatus >> 8) & 0xff);
     const signal_num: u8 = @intCast(ustatus & 0x7f);
+    // No signal has this number: it marks a stop (and, on some systems,
+    // "continued").
+    if (signal_num == 0x7f) return .stopped;
     completion.setResult(.process_wait, .{
         .code = exit_code,
         .signal = if (signal_num != 0) signal_num else null,
     });
-    return true;
+    return .taken;
 }
 
 const CheckResult = enum { completed, requeue };
@@ -1353,16 +1367,22 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
                 @fromBackingInt(@intCast(@as(i32, @intCast(event.data))))
             else
                 null;
-            // After NOTE_EXIT, waitpid waits for the status. A refused
-            // registration only takes a status that is already there.
-            const options: c_int = if (refused == null) 0 else posix.system.W.NOHANG;
-            if (takeStatus(comp, options)) return .completed;
-            // ESRCH: the process has ended or is ending. Its end can wait for
-            // this thread (a session leader's waits until its terminal's output
-            // is read), so poll() parks the wait.
-            if (refused == .SRCH) return .requeue;
+            // The loop's thread never waits for a status: it may not be there
+            // yet after NOTE_EXIT either.
+            switch (takeStatus(comp)) {
+                .taken => return .completed,
+                // The process lives on, so keep the wait: poll() parks it.
+                .stopped => return .requeue,
+                .none => {},
+            }
+            // After NOTE_EXIT, or a refusal with ESRCH, the process has ended or
+            // is ending. Its end can wait for this thread (a session leader's
+            // waits until its terminal's output is read), so poll() parks the
+            // wait.
+            const errno = refused orelse return .requeue;
+            if (errno == .SRCH) return .requeue;
             // After another errno the process may live on.
-            comp.setError(if (refused == .NOMEM) error.SystemResources else error.Unexpected);
+            comp.setError(if (errno == .NOMEM) error.SystemResources else error.Unexpected);
             return .completed;
         },
         else => {

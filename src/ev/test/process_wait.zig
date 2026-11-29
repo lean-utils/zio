@@ -295,6 +295,202 @@ test "ProcessWait: a registration refused for memory is SystemResources" {
     try std.testing.expectError(error.SystemResources, wait.getResult());
 }
 
+test "ProcessWait: an exit event without a status does not wait for it" {
+    // Darwin only: `waitid` is declared with its values.
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var child = try spawnWaitingChild(io);
+    defer if (child.id != null) child.kill(io);
+
+    // NOTE_EXIT can come before the status. The kernel cannot be made to show
+    // that, so the event is made here, for a child whose stdin is still open. A
+    // `waitpid` that waits would never return here: that failure is a hang.
+    var wait = ProcessWait.init(child.id.?);
+    const event: std.c.Kevent = .{
+        .ident = @intCast(child.id.?),
+        .filter = std.c.EVFILT.PROC,
+        .flags = 0,
+        .fflags = std.c.NOTE.EXIT,
+        .data = 0,
+        .udata = 0,
+    };
+    try std.testing.expectEqual(.requeue, Backend.checkCompletion(&wait.c, &event));
+    try std.testing.expect(!wait.c.has_result);
+
+    try releaseAndAwaitStatus(io, &child);
+    try std.testing.expectEqual(.completed, Backend.checkCompletion(&wait.c, &event));
+    const result = try wait.getResult();
+    child.id = null;
+    try std.testing.expectEqual(5, result.code);
+}
+
+// Darwin's values.
+extern "c" fn ptrace(request: c_int, pid: std.c.pid_t, addr: usize, data: c_int) c_int;
+const PT_TRACE_ME = 0;
+const PT_CONTINUE = 7;
+const PT_KILL = 8;
+const CLD_STOPPED = 5;
+const WNOHANG = 0x1;
+const WSTOPPED = 0x8;
+
+/// A child traced by this process that stops itself twice and then ends with
+/// code 9.
+const TracedChild = struct {
+    pid: std.c.pid_t,
+
+    const code = 9;
+
+    fn spawn() !TracedChild {
+        const pid = std.c.fork();
+        if (pid == 0) {
+            // Only async-signal-safe calls.
+            if (ptrace(PT_TRACE_ME, 0, 0, 0) != 0) std.c._exit(100);
+            for (0..2) |_| {
+                if (std.c.kill(std.c.getpid(), .STOP) != 0) std.c._exit(101);
+            }
+            std.c._exit(code);
+        }
+        try std.testing.expect(pid > 0);
+        return .{ .pid = pid };
+    }
+
+    /// Waits for the child to be stopped, leaving the report of the stop there.
+    fn awaitStop(self: *TracedChild) !void {
+        var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+        while (true) {
+            // WEXITED: a child that ended instead fails the test here.
+            const rc = waitid(P_PID, @intCast(self.pid), &info, WEXITED | WSTOPPED | WNOWAIT);
+            if (std.posix.errno(rc) == .INTR) continue;
+            try std.testing.expectEqual(0, rc);
+            return std.testing.expectEqual(CLD_STOPPED, @as(c_int, @intCast(info.code)));
+        }
+    }
+
+    /// Waits for the child to have ended, without reaping it.
+    fn awaitEnd(self: *TracedChild) !void {
+        var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+        while (true) {
+            const rc = waitid(P_PID, @intCast(self.pid), &info, WEXITED | WNOWAIT);
+            if (std.posix.errno(rc) == .INTR) continue;
+            return std.testing.expectEqual(0, rc);
+        }
+    }
+
+    /// Whether a report of a stop is still there to be taken.
+    fn stopReported(self: *TracedChild) !bool {
+        var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+        while (true) {
+            const rc = waitid(P_PID, @intCast(self.pid), &info, WSTOPPED | WNOWAIT | WNOHANG);
+            if (std.posix.errno(rc) == .INTR) continue;
+            try std.testing.expectEqual(0, rc);
+            return info.pid == self.pid;
+        }
+    }
+
+    fn resumeIt(self: *TracedChild) !void {
+        // Address 1: go on where it stopped, with no signal.
+        try std.testing.expectEqual(0, ptrace(PT_CONTINUE, self.pid, 1, 0));
+    }
+
+    /// Takes the status that is left once a wait has taken the end: Darwin
+    /// hands a child that its parent traced back to that parent.
+    fn reap(self: *TracedChild, expected: c_int) !void {
+        var status: c_int = 0;
+        try std.testing.expectEqual(self.pid, std.c.waitpid(self.pid, &status, WNOHANG));
+        try std.testing.expectEqual(expected, status);
+        try std.testing.expect(!self.exists());
+    }
+
+    /// Whether the pid still names a child of this process.
+    fn exists(self: *TracedChild) bool {
+        var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+        while (true) {
+            const rc = waitid(P_PID, @intCast(self.pid), &info, WEXITED | WSTOPPED | WNOWAIT | WNOHANG);
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                else => |err| return err != .CHILD,
+            }
+        }
+    }
+
+    /// Ends and reaps what is left of the child.
+    fn deinit(self: *TracedChild) void {
+        // A pid that names no child anymore may be another process by now.
+        if (!self.exists()) return;
+        // SIGKILL alone leaves a stopped traced child where it is.
+        _ = ptrace(PT_KILL, self.pid, 0, 0);
+        _ = std.c.kill(self.pid, .KILL);
+        while (true) {
+            var status: c_int = 0;
+            const rc = std.c.waitpid(self.pid, &status, 0);
+            // ECHILD: nothing is left of it.
+            if (rc < 0 and std.posix.errno(rc) != .INTR) return;
+        }
+    }
+};
+
+test "ProcessWait: a stopped traced child under a refused registration does not end its wait" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var child = try TracedChild.spawn();
+    defer child.deinit();
+    try child.awaitStop();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var wait = ProcessWait.init(child.pid);
+    loop.add(&wait.c);
+    try refuseRegistration(&loop, child.pid);
+    try loop.poll(.zero);
+    try std.testing.expect(!wait.c.has_result);
+    try std.testing.expect(wait.internal.ending);
+
+    // A second stop, found by the kept wait at its SIGCHLD.
+    try child.resumeIt();
+    try child.awaitStop();
+    while (try child.stopReported()) try loop.poll(.max);
+    try std.testing.expect(!wait.c.has_result);
+    try std.testing.expect(wait.internal.ending);
+
+    try child.resumeIt();
+    try loop.run();
+    const result = try wait.getResult();
+    try std.testing.expectEqual(TracedChild.code, result.code);
+    try std.testing.expectEqual(null, result.signal);
+    try child.reap(TracedChild.code << 8);
+}
+
+test "ProcessWait: an end is reported over a stop that nothing took" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var child = try TracedChild.spawn();
+    defer child.deinit();
+    try child.awaitStop();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var wait = ProcessWait.init(child.pid);
+    loop.add(&wait.c);
+    try loop.poll(.zero);
+    try std.testing.expect(!wait.c.has_result);
+    // The registration was accepted: nothing has taken the stop.
+    try std.testing.expect(try child.stopReported());
+
+    try std.testing.expectEqual(0, ptrace(PT_KILL, child.pid, 0, 0));
+    // The end is there, and its event with it, before the loop asks.
+    try child.awaitEnd();
+    try loop.poll(.zero);
+    const result = try wait.getResult();
+    const kill: u8 = @intCast(@backingInt(std.c.SIG.KILL));
+    try std.testing.expectEqual(@as(?u8, kill), result.signal);
+    try child.reap(kill);
+}
+
 // Darwin's libc, and its request to take a controlling terminal.
 const TIOCSCTTY = 0x20007461;
 extern "c" fn openpty(master: *std.c.fd_t, slave: *std.c.fd_t, name: ?[*]u8, termios: ?*const anyopaque, winsize: ?*const anyopaque) c_int;
