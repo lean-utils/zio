@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The kqueue backend no longer loses the removal of a registration when there is
+  no memory to buffer it: it reserves the room when the registration is made. The
+  lost removal left a registration that woke every poll once its descriptor was
+  ready. A pipe poll, streaming file operation or process wait that cannot be
+  registered for lack of memory fails with `SystemResources` instead of
+  `Unexpected`, without logging; an `ev.MachPort`, whose error set lacks it,
+  still fails with `Unexpected`.
+
 - The kqueue backend no longer fails every poll once more changes than its event
   list holds (`queue_size`) fail in one call. The list grows to hold a failure for
   each buffered change; without the memory for that, the poll returns

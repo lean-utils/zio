@@ -11,6 +11,8 @@ const NetSendTo = @import("completion.zig").NetSendTo;
 const NetPoll = @import("completion.zig").NetPoll;
 const Backend = @import("backend.zig").Backend;
 const PipePoll = @import("completion.zig").PipePoll;
+const ProcessWait = @import("completion.zig").ProcessWait;
+const MachPort = @import("completion.zig").MachPort;
 const FileReadStreaming = @import("completion.zig").FileReadStreaming;
 const FileWriteStreaming = @import("completion.zig").FileWriteStreaming;
 const ReadBuf = @import("buf.zig").ReadBuf;
@@ -608,6 +610,151 @@ test "Pipe: a poll without memory for the event list keeps the changes" {
     failing.resize_fail_index = std.math.maxInt(usize);
     try loop.run();
     try expectRefused(&polls);
+}
+
+fn stopAllocating(failing: *std.testing.FailingAllocator) void {
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+}
+
+fn allocateAgain(failing: *std.testing.FailingAllocator) void {
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+}
+
+test "Pipe: polls canceled without memory leave no registration" {
+    const kqueue = @import("backends/kqueue.zig");
+    if (Backend != kqueue) return error.SkipZigTest;
+
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var loop: Loop = undefined;
+    try loop.init(.{ .allocator = failing.allocator(), .queue_size = 4 });
+    defer loop.deinit();
+
+    var pipes: [16][2]fs.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (pipes[0..opened]) |pipefd| {
+        _ = fs.close(pipefd[0]) catch {};
+        _ = fs.close(pipefd[1]) catch {};
+    };
+
+    // Registered a queue's length at a time, so the registrations alone give the
+    // change buffer no room for all the deletions.
+    var polls: [pipes.len]PipePoll = undefined;
+    for (&pipes, &polls, 1..) |*pipefd, *poll, count| {
+        pipefd.* = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+        opened = count;
+        poll.* = .init(pipefd[0], .read);
+        loop.add(&poll.c);
+        if (count % 4 == 0) _ = try loop.backend.poll(&loop.state, .zero);
+    }
+
+    stopAllocating(&failing);
+    for (&polls) |*poll| loop.cancel(&poll.c);
+    allocateAgain(&failing);
+    // Hands the deletions to the kernel. The descriptors stay open.
+    _ = try loop.backend.poll(&loop.state, .zero);
+
+    for (pipes) |pipefd| try std.testing.expectEqual(1, posix.system.write(pipefd[1], "x", 1));
+    // Asked past the loop, which would drop an event it has no wait for: nothing
+    // is left that could wake a poll.
+    var events: [pipes.len]std.c.Kevent = undefined;
+    const timeout: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    try std.testing.expectEqual(0, std.c.kevent(loop.backend.kqueue_fd, &events, 0, &events, events.len, &timeout));
+
+    try loop.run();
+    for (&polls) |*poll| try std.testing.expectError(error.Canceled, poll.getResult());
+}
+
+/// Adds each of `waits` while nothing can be allocated, then ends them. Those
+/// the backend could not take must have failed with `refused`, the others are
+/// canceled; at least one of them was refused.
+fn expectRefusedForMemory(
+    loop: *Loop,
+    failing: *std.testing.FailingAllocator,
+    waits: anytype,
+    refused: anyerror,
+) !void {
+    stopAllocating(failing);
+    for (waits) |*wait| loop.add(&wait.c);
+    allocateAgain(failing);
+    for (waits) |*wait| loop.cancel(&wait.c);
+    try loop.run();
+
+    var count: usize = 0;
+    for (waits) |*wait| {
+        if (wait.getResult()) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| if (err != error.Canceled) {
+            try std.testing.expectEqual(refused, @as(anyerror, err));
+            count += 1;
+        }
+    }
+    try std.testing.expect(count > 0);
+}
+
+/// Descriptor numbers nothing has open: an arm refused for memory never reaches
+/// the kernel, and the others are canceled before it could answer.
+fn unopened(i: usize) fs.fd_t {
+    return std.math.maxInt(i32) - @as(i32, @intCast(i));
+}
+
+test "Loop: an arm without memory fails with SystemResources" {
+    const kqueue = @import("backends/kqueue.zig");
+    if (Backend != kqueue) return error.SkipZigTest;
+
+    // The change buffer runs out first, and then, given room, the poll queue.
+    for ([_]usize{ 0, 1024 }) |change_room| {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        var loop: Loop = undefined;
+        try loop.init(.{ .allocator = failing.allocator(), .queue_size = 1 });
+        defer loop.deinit();
+        try loop.backend.change_buffer.ensureTotalCapacity(failing.allocator(), change_room);
+        // Which of the two refuses. With no room in the change buffer for a
+        // change and its removal, it refuses while the poll queue has room for a
+        // key. With room for both of each of the 64 keys, only the poll queue,
+        // which cannot hold them, can.
+        try std.testing.expect(loop.backend.poll_queue.capacity() > 0);
+        if (change_room == 0) {
+            try std.testing.expect(loop.backend.change_buffer.capacity < 2);
+        } else {
+            try std.testing.expect(loop.backend.poll_queue.capacity() < 64);
+            try std.testing.expect(loop.backend.change_buffer.capacity > 2 * 64);
+        }
+
+        var polls: [64]PipePoll = undefined;
+        for (&polls, 0..) |*poll, i| poll.* = .init(unopened(i), .read);
+        try expectRefusedForMemory(&loop, &failing, &polls, error.SystemResources);
+        try std.testing.expectEqual(0, loop.backend.poll_queue.count());
+
+        var buf: [1]u8 = undefined;
+        var read_iovecs: [64][1]fs.iovec = undefined;
+        var reads: [64]FileReadStreaming = undefined;
+        for (&reads, &read_iovecs, 64..) |*read, *iovecs, i| {
+            read.* = .init(unopened(i), .fromSlice(&buf, iovecs));
+            read.streaming_route = .pollable;
+        }
+        try expectRefusedForMemory(&loop, &failing, &reads, error.SystemResources);
+
+        var write_iovecs: [64][1]fs.iovec_const = undefined;
+        var writes: [64]FileWriteStreaming = undefined;
+        for (&writes, &write_iovecs, 128..) |*write, *iovecs, i| {
+            write.* = .init(unopened(i), .fromSlice("x", iovecs));
+            write.streaming_route = .pollable;
+        }
+        try expectRefusedForMemory(&loop, &failing, &writes, error.SystemResources);
+
+        var processes: [64]ProcessWait = undefined;
+        for (&processes, 192..) |*wait, i| wait.* = .init(unopened(i));
+        try expectRefusedForMemory(&loop, &failing, &processes, error.SystemResources);
+
+        // A MachPort wait has no SystemResources in its error set.
+        if (builtin.os.tag.isDarwin()) {
+            var ports: [64]MachPort = undefined;
+            for (&ports, 256..) |*port, i| port.* = .init(@intCast(unopened(i)));
+            try expectRefusedForMemory(&loop, &failing, &ports, error.Unexpected);
+        }
+    }
 }
 
 test "Pipe: poll for writability with the read end closed is ready" {

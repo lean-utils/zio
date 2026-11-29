@@ -211,6 +211,8 @@ test "ProcessWait: a refused registration of an ended child gives its status" {
     const result = try wait.getResult();
     child.id = null;
     try std.testing.expectEqual(5, result.code);
+    // The refusal's event took the status: the wait was never kept for SIGCHLD.
+    try std.testing.expect(!loop.backend.watches_sigchld);
 }
 
 test "ProcessWait: a child that ended before it was watched gives its status" {
@@ -291,7 +293,7 @@ test "ProcessWait: a registration refused for memory is SystemResources" {
     // The kernel cannot be made to refuse with ENOMEM, so the event is made here.
     var wait = ProcessWait.init(child.id.?);
     const event = refusal(child.id.?, .NOMEM);
-    _ = Backend.checkCompletion(&wait.c, &event);
+    try std.testing.expectEqual(.completed, Backend.checkCompletion(&wait.c, &event));
     try std.testing.expectError(error.SystemResources, wait.getResult());
 }
 

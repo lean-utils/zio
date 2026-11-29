@@ -474,8 +474,31 @@ fn getFflags(completion: *Completion) u32 {
     };
 }
 
+/// A slot of the change buffer. Beyond the slots it hands out, it keeps room for
+/// one change for each key of `poll_queue`: the EV_DELETE of that registration,
+/// which therefore needs no memory (see removeFromPollQueue). Every change but
+/// that one is buffered through here.
 fn reserveChange(self: *Self) !*std.c.Kevent {
-    return self.change_buffer.addOne(self.allocator);
+    try self.change_buffer.ensureUnusedCapacity(self.allocator, self.poll_queue.count() + 1);
+    return self.change_buffer.addOneAssumeCapacity();
+}
+
+/// Ends a completion that poll_queue could not take for lack of memory.
+fn refuseForMemory(state: *LoopState, completion: *Completion) void {
+    switch (completion.op) {
+        .pipe_poll,
+        .file_read_streaming,
+        .file_write_streaming,
+        .process_wait,
+        => completion.setError(error.SystemResources),
+        // Its error set has no `SystemResources`: only the log names the cause.
+        .mach_port => {
+            log.err("kqueue: no memory to wait for a mach port", .{});
+            completion.setError(error.Unexpected);
+        },
+        else => unreachable,
+    }
+    state.markCompletedFromBackend(completion);
 }
 
 fn addToPollQueue(self: *Self, state: *LoopState, completion: *Completion) void {
@@ -487,9 +510,7 @@ fn addToPollQueue(self: *Self, state: *LoopState, completion: *Completion) void 
     completion.next = null;
 
     const gop = self.poll_queue.getOrPut(self.allocator, key) catch {
-        log.err("Failed to add to poll queue: OutOfMemory", .{});
-        completion.setError(error.Unexpected);
-        state.markCompletedFromBackend(completion);
+        refuseForMemory(state, completion);
         return;
     };
 
@@ -497,8 +518,7 @@ fn addToPollQueue(self: *Self, state: *LoopState, completion: *Completion) void 
         gop.value_ptr.* = .{ .completions = .{} };
         const change = self.reserveChange() catch {
             _ = self.poll_queue.remove(key);
-            completion.setError(error.Unexpected);
-            state.markCompletedFromBackend(completion);
+            refuseForMemory(state, completion);
             return;
         };
         change.* = .{
@@ -523,18 +543,16 @@ fn removeFromPollQueue(self: *Self, completion: *Completion) void {
     _ = entry.completions.remove(completion);
 
     if (entry.completions.head == null) {
-        const change = self.reserveChange() catch {
-            _ = self.poll_queue.remove(key);
-            return;
-        };
-        change.* = .{
+        // Takes the room reserveChange kept for this key. A deletion that was
+        // lost would leave a registration that wakes every poll once ready.
+        self.change_buffer.appendAssumeCapacity(.{
             .ident = ident,
             .filter = filter,
             .flags = std.c.EV.DELETE,
             .fflags = 0,
             .data = 0,
             .udata = delete_marker,
-        };
+        });
         _ = self.poll_queue.remove(key);
     }
 }
