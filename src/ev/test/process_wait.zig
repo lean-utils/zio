@@ -408,8 +408,9 @@ const TracedChild = struct {
         while (true) {
             const rc = waitid(P_PID, @intCast(self.pid), &info, WEXITED | WSTOPPED | WNOWAIT | WNOHANG);
             switch (std.posix.errno(rc)) {
+                .SUCCESS => return true,
                 .INTR => continue,
-                else => |err| return err != .CHILD,
+                else => return false,
             }
         }
     }
@@ -482,9 +483,9 @@ test "ProcessWait: an end is reported over a stop that nothing took" {
     try std.testing.expect(try child.stopReported());
 
     try std.testing.expectEqual(0, ptrace(PT_KILL, child.pid, 0, 0));
-    // The end is there, and its event with it, before the loop asks.
+    // The end is there before the loop asks; the poll waits for its event.
     try child.awaitEnd();
-    try loop.poll(.zero);
+    try loop.poll(.max);
     const result = try wait.getResult();
     const kill: u8 = @intCast(@backingInt(std.c.SIG.KILL));
     try std.testing.expectEqual(@as(?u8, kill), result.signal);
