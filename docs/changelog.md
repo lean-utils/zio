@@ -12,8 +12,11 @@ All notable changes to this project will be documented in this file.
   `OutOfMemory` and keeps the changes for the next one.
 
 - `ev.PipePoll` on the kqueue backend no longer reports a descriptor the kernel
-  refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
-  for the registration's errno.
+  refuses to watch, such as `/dev/tty` on macOS, as ready. A registration refused
+  with `EINVAL`, as for that device, fails with `error.PollNotSupported`, new in
+  `ev.PipePoll.Error`, without logging; one refused with another errno fails with
+  the error for it. A write registration refused because the read end is already
+  closed (FreeBSD, NetBSD) is still reported as ready.
 
 - `ev.ProcessWait` on the kqueue backend no longer blocks the loop until a child
   ends when the kernel refuses to watch it with an error other than "no such
