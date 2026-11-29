@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `ev.PipePoll` on the kqueue backend no longer reports a descriptor the kernel
+  refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
+  for the registration's errno.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 
