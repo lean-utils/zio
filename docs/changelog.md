@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `ev.Loop.flush` on the kqueue backend hands the kernel the buffered changes
+  without waiting, also where `poll` makes no backend call (a loop that is done,
+  or a zero cap with nothing in flight) and so left the removal of a canceled
+  registration buffered.
+
 ### Fixed
 
 - The kqueue backend no longer loses the removal of a registration when there is

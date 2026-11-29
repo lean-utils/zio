@@ -666,6 +666,102 @@ test "Pipe: polls canceled without memory leave no registration" {
     for (&polls) |*poll| try std.testing.expectError(error.Canceled, poll.getResult());
 }
 
+/// The events the kernel holds for `loop`, asked past the loop and without
+/// handing it a change.
+fn heldEvents(loop: *Loop) !c_int {
+    var events: [4]std.c.Kevent = undefined;
+    const timeout: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = std.c.kevent(loop.backend.kqueue_fd, &events, 0, &events, events.len, &timeout);
+    if (rc < 0) return error.KeventFailed;
+    return rc;
+}
+
+test "Loop: flush removes a canceled registration from a loop that is done" {
+    const kqueue = @import("backends/kqueue.zig");
+    if (Backend != kqueue) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    defer _ = fs.close(pipefd[0]) catch {};
+    defer _ = fs.close(pipefd[1]) catch {};
+
+    var poll: PipePoll = .init(pipefd[0], .read);
+    loop.add(&poll.c);
+    // In flight, so this poll registers it.
+    try loop.poll(.zero);
+    loop.cancel(&poll.c);
+    try loop.poll(.zero);
+    try std.testing.expectError(error.Canceled, poll.getResult());
+    // The loop is done: nothing in flight, no timer, no async handle.
+    try std.testing.expect(!loop.backend.hasInflight());
+    try std.testing.expect(loop.state.async_handles.empty() and loop.state.completions.empty());
+
+    // Ready, with the descriptor open: a registration that stayed says so, and
+    // `poll` leaves it there, whatever its cap.
+    try std.testing.expectEqual(1, posix.system.write(pipefd[1], "x", 1));
+    try loop.poll(.zero);
+    try loop.poll(.fromNanoseconds(1));
+    try std.testing.expectEqual(1, try heldEvents(&loop));
+
+    try loop.flush();
+    try std.testing.expectEqual(0, try heldEvents(&loop));
+    try std.testing.expectEqual(0, loop.backend.change_buffer.items.len);
+}
+
+test "Loop: flush completes the waits the kernel answers, and keeps their removals" {
+    const kqueue = @import("backends/kqueue.zig");
+    if (Backend != kqueue) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    defer _ = fs.close(pipefd[0]) catch {};
+    defer _ = fs.close(pipefd[1]) catch {};
+    try std.testing.expectEqual(1, posix.system.write(pipefd[1], "x", 1));
+
+    var ready: PipePoll = .init(pipefd[0], .read);
+    loop.add(&ready.c);
+    // The first call registers it and, the pipe being ready, takes its event.
+    try loop.flush();
+    try ready.getResult();
+    try std.testing.expectEqual(1, loop.backend.change_buffer.items.len);
+    try loop.flush();
+    try std.testing.expectEqual(0, loop.backend.change_buffer.items.len);
+    try std.testing.expectEqual(0, try heldEvents(&loop));
+
+    // No process has this pid, so its registration is refused.
+    var refused: ProcessWait = .init(0x7fff_0000);
+    loop.add(&refused.c);
+    try loop.flush();
+    try std.testing.expectError(error.ProcessNotFound, refused.getResult());
+    try loop.flush();
+    try std.testing.expectEqual(0, loop.backend.change_buffer.items.len);
+
+    // A wake is left to the next poll, which does not block on it.
+    var wake: Async = .init();
+    loop.add(&wake.c);
+    var other: PipePoll = .init(pipefd[1], .read);
+    loop.add(&other.c);
+    wake.notify();
+    try loop.flush();
+    try std.testing.expect(!wake.c.has_result);
+    // Checked before the poll, which would block for ever without the request.
+    const State = @TypeOf(loop.state);
+    try std.testing.expect(loop.state.wake_requested.load(.monotonic) & State.wake_async != 0);
+    try loop.poll(.max);
+    try wake.getResult();
+    loop.cancel(&other.c);
+    try std.testing.expectError(error.Canceled, other.getResult());
+    try std.testing.expectEqual(1, loop.backend.change_buffer.items.len);
+    try loop.flush();
+    try std.testing.expectEqual(0, loop.backend.change_buffer.items.len);
+}
+
 /// Adds each of `waits` while nothing can be allocated, then ends them. Those
 /// the backend could not take must have failed with `refused`, the others are
 /// canceled; at least one of them was refused.

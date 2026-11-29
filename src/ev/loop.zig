@@ -1507,6 +1507,28 @@ pub const Loop = struct {
         self.state.markCompleted(&op.c);
     }
 
+    /// Hands the kernel the changes the backend still buffers, without
+    /// waiting, also where `poll` makes no backend call: on a loop that is
+    /// `done()`, and with a zero cap while nothing is in flight. Without it the
+    /// removal of a canceled registration can stay buffered until a later wait
+    /// is added. No call is made when nothing is buffered.
+    ///
+    /// The one call takes what the kernel answers as `poll` does, so a refused
+    /// registration, and a ready one, can complete its wait here. What taking
+    /// the answers buffers, the removal of such a wait's registration, is left
+    /// for the next call. Timers, async handles, cross-thread requests and
+    /// completions that defer their callback are left to the next `poll`. On an
+    /// error of `poll`'s backend call the changes stay as that call leaves them.
+    ///
+    /// Must be called on this loop's own thread, not from a callback. Only the
+    /// kqueue backend has it; with another one a call does not compile.
+    pub fn flush(self: *Loop) !void {
+        std.debug.assert(self.state.initialized);
+        self.assertOwnThread();
+        if (!@hasDecl(Backend, "flush")) @compileError("Loop.flush: only the kqueue backend has it");
+        try self.backend.flush(&self.state);
+    }
+
     /// Process one batch of events: expire timers, poll the backend for
     /// completions, run callbacks. `wait_cap` bounds how long the backend poll
     /// may block: `.zero` never blocks (and skips the poll syscall entirely

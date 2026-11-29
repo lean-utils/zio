@@ -788,6 +788,13 @@ pub fn cancel(self: *Self, state: *LoopState, target: *Completion) void {
     state.markCompletedFromBackend(target);
 }
 
+/// `Loop.flush`. kevent takes changes and returns events in one call, so the
+/// answers go through `poll`.
+pub fn flush(self: *Self, state: *LoopState) !void {
+    if (self.change_buffer.items.len == 0) return;
+    _ = try self.poll(state, .zero);
+}
+
 pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     var timeout_spec: std.c.timespec = undefined;
     const timeout_ptr: ?*const std.c.timespec = if (timeout.value < std.math.maxInt(time.TimeInt)) blk: {
