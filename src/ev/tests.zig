@@ -531,6 +531,75 @@ test "Pipe: poll on a device kqueue cannot watch fails" {
     try std.testing.expectError(error.Unexpected, read_poll.getResult());
 }
 
+/// Adds a poll of each of `polls` on a descriptor number nothing has open, so
+/// that the kernel refuses its registration.
+fn addRefusedPolls(loop: *Loop, polls: []PipePoll) void {
+    for (polls, 0..) |*poll, i| {
+        poll.* = .init(std.math.maxInt(i32) - @as(i32, @intCast(i)), .read);
+        loop.add(&poll.c);
+    }
+}
+
+fn expectRefused(polls: []const PipePoll) !void {
+    for (polls) |*poll| {
+        try std.testing.expectError(error.NotOpenForReading, poll.getResult());
+    }
+}
+
+test "Pipe: more refused polls than the event list holds all fail" {
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{ .allocator = std.testing.allocator, .queue_size = 4 });
+    defer loop.deinit();
+
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    defer _ = fs.close(pipefd[0]) catch {};
+    defer _ = fs.close(pipefd[1]) catch {};
+    try std.testing.expectEqual(1, posix.system.write(pipefd[1], "x", 1));
+
+    // One more failing change than the event list holds, and a registration
+    // that succeeds in the same call.
+    var first: [5]PipePoll = undefined;
+    addRefusedPolls(&loop, &first);
+    var beside: PipePoll = .init(pipefd[0], .read);
+    loop.add(&beside.c);
+    try loop.run();
+    try expectRefused(&first);
+    try beside.getResult();
+
+    // The deletions queued for those registrations fail too, and go out with
+    // more refused registrations than the first call carried.
+    var second: [40]PipePoll = undefined;
+    addRefusedPolls(&loop, &second);
+    var after: PipePoll = .init(pipefd[0], .read);
+    loop.add(&after.c);
+    try loop.run();
+    try expectRefused(&second);
+    try after.getResult();
+}
+
+test "Pipe: a poll without memory for the event list keeps the changes" {
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var loop: Loop = undefined;
+    try loop.init(.{ .allocator = failing.allocator(), .queue_size = 4 });
+    defer loop.deinit();
+
+    var polls: [9]PipePoll = undefined;
+    addRefusedPolls(&loop, &polls);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, loop.poll(.zero));
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try loop.run();
+    try expectRefused(&polls);
+}
+
 test "Pipe: poll for writability with the read end closed is ready" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 

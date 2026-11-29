@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The kqueue backend no longer fails every poll once more changes than its event
+  list holds (`queue_size`) fail in one call. The list grows to hold a failure for
+  each buffered change; without the memory for that, the poll returns
+  `OutOfMemory` and keeps the changes for the next one.
+
 - `ev.PipePoll` on the kqueue backend no longer reports a descriptor the kernel
   refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
   for the registration's errno.
